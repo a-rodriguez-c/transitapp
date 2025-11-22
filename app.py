@@ -33,12 +33,22 @@ elevenlabs_client = ElevenLabs(api_key=ELEVENLABS_API_KEY) if ELEVENLABS_API_KEY
 twilio_client = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN) if TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN else None
 
 
-def _response(status_code: int, body: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "statusCode": status_code,
-        "headers": {"Content-Type": "application/json"},
-        "body": json.dumps(body),
-    }
+def _response(status_code: int, body: Dict[str, Any], content_type: str = "application/json") -> Dict[str, Any]:
+    """Genera una respuesta HTTP con el content-type especificado."""
+    if content_type == "text/xml":
+        # Para respuestas TwiML
+        return {
+            "statusCode": status_code,
+            "headers": {"Content-Type": "text/xml"},
+            "body": body if isinstance(body, str) else str(body),
+        }
+    else:
+        # Para respuestas JSON (análisis directo)
+        return {
+            "statusCode": status_code,
+            "headers": {"Content-Type": "application/json"},
+            "body": json.dumps(body),
+        }
 
 
 @traceable(name="WhatsApp_Audio_Handler", run_type="chain")
@@ -48,7 +58,31 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     Soporta:
     - POST /webhook: Webhook de Twilio (application/x-www-form-urlencoded)
     - POST /analyze-audio: Análisis directo de audio binario
+    - Invocación asíncrona: Procesamiento en segundo plano
     """
+
+    # Verificar si es una invocación asíncrona para procesamiento en segundo plano
+    if event.get("async_processing"):
+        print("🔄 Procesamiento asíncrono detectado")
+        from_number = event.get("from_number")
+        message_sid = event.get("message_sid")
+        audio_s3_key = event.get("audio_bytes_s3_key")
+        
+        # Descargar el audio desde S3
+        try:
+            audio_obj = s3.get_object(Bucket=AUDIO_BUCKET, Key=audio_s3_key)
+            audio_bytes = audio_obj['Body'].read()
+            print(f"✅ Audio descargado desde S3: {len(audio_bytes)} bytes")
+            
+            # Procesar el audio
+            _process_audio_sync(from_number, message_sid, audio_bytes, audio_s3_key)
+            
+            return {"status": "async_processing_completed"}
+        except Exception as e:
+            print(f"❌ Error en procesamiento asíncrono: {e}")
+            import traceback
+            traceback.print_exc()
+            return {"status": "async_processing_failed", "error": str(e)}
 
     http_method = event.get("requestContext", {}).get("http", {}).get("method") or event.get("httpMethod")
     path = event.get("requestContext", {}).get("http", {}).get("path") or event.get("path", "")
@@ -61,8 +95,8 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         else:
             return _handle_incoming_message(event)
 
-    # Para otros métodos devolvemos 200 para que Twilio no reintente innecesariamente
-    return _response(200, {"message": "ok"})
+    # Para otros métodos devolvemos 200 con TwiML vacío para que Twilio no reintente innecesariamente
+    return _response(200, '<?xml version="1.0" encoding="UTF-8"?><Response></Response>', content_type="text/xml")
 
 
 @traceable(name="Direct_Audio_Analysis", run_type="chain")
@@ -195,10 +229,10 @@ def _handle_incoming_message(event: Dict[str, Any]) -> Dict[str, Any]:
     print(f"DEBUG: Event recibido: {json.dumps(event)}")
     
     if not AUDIO_BUCKET:
-        return _response(500, {"message": "AUDIO_BUCKET (bucket S3) no configurado"})
+        return _response(200, '<?xml version="1.0" encoding="UTF-8"?><Response></Response>', content_type="text/xml")
 
     if not TWILIO_ACCOUNT_SID or not TWILIO_AUTH_TOKEN:
-        return _response(500, {"message": "TWILIO_ACCOUNT_SID o TWILIO_AUTH_TOKEN no configurados"})
+        return _response(200, '<?xml version="1.0" encoding="UTF-8"?><Response></Response>', content_type="text/xml")
 
     # Twilio envía el body como querystring form-url-encoded
     body_str = event.get("body") or ""
@@ -228,16 +262,16 @@ def _handle_incoming_message(event: Dict[str, Any]) -> Dict[str, Any]:
         num_media = 0
 
     if num_media < 1:
-        return _response(200, {"status": "ignored", "reason": "sin media"})
+        return _response(200, '<?xml version="1.0" encoding="UTF-8"?><Response></Response>', content_type="text/xml")
 
     media_url = (params.get("MediaUrl0") or [None])[0]
     media_content_type = (params.get("MediaContentType0") or [""])[0]
 
     if not media_url:
-        return _response(200, {"status": "ignored", "reason": "sin MediaUrl0"})
+        return _response(200, '<?xml version="1.0" encoding="UTF-8"?><Response></Response>', content_type="text/xml")
 
     if not media_content_type.startswith("audio/"):
-        return _response(200, {"status": "ignored", "reason": f"content-type {media_content_type} no es audio"})
+        return _response(200, '<?xml version="1.0" encoding="UTF-8"?><Response></Response>', content_type="text/xml")
 
     message_sid = (params.get("MessageSid") or [""])[0]
     object_key = f"twilio-whatsapp-audios/{message_sid or 'no-message-sid'}.ogg"
@@ -245,12 +279,57 @@ def _handle_incoming_message(event: Dict[str, Any]) -> Dict[str, Any]:
     downloaded, size_bytes, audio_bytes = _download_and_upload_to_s3(media_url, media_content_type, AUDIO_BUCKET, object_key)
 
     if not downloaded:
-        return _response(500, {"status": "error", "message": "No se pudo descargar/subir el audio"})
+        return _response(200, '<?xml version="1.0" encoding="UTF-8"?><Response></Response>', content_type="text/xml")
 
     # MENSAJE INMEDIATO: Enviar confirmación de recepción
     immediate_message = "✅ Hemos recibido tu audio. Estamos validando con nuestros abogados para apoyarte en esa solicitud. Te responderemos en breve."
     _send_immediate_confirmation(from_number, immediate_message)
 
+    # ⚡ RESPUESTA RÁPIDA A TWILIO (< 3 segundos)
+    # Procesar el resto de forma asíncrona para evitar timeout de 15 segundos
+    print(f"✅ Respondiendo a Twilio inmediatamente para evitar timeout")
+    print(f"🔄 Iniciando procesamiento asíncrono del audio...")
+    
+    # Invocar procesamiento asíncrono en segundo plano
+    try:
+        lambda_client = boto3.client('lambda')
+        async_payload = {
+            "async_processing": True,
+            "from_number": from_number,
+            "message_sid": message_sid,
+            "audio_bytes_s3_key": object_key,
+            "audio_size": size_bytes
+        }
+        
+        # Invocar esta misma Lambda de forma asíncrona
+        lambda_client.invoke(
+            FunctionName=os.environ.get('AWS_LAMBDA_FUNCTION_NAME'),
+            InvocationType='Event',  # Asíncrono
+            Payload=json.dumps(async_payload)
+        )
+        print(f"✅ Procesamiento asíncrono iniciado para MessageSid: {message_sid}")
+    except Exception as e:
+        print(f"⚠️  Error iniciando procesamiento asíncrono: {e}")
+        # Continuar con procesamiento síncrono como fallback
+        _process_audio_sync(from_number, message_sid, audio_bytes, object_key)
+
+    # Responder con TwiML vacío para que Twilio acepte la respuesta
+    twiml_response = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
+    
+    print(f"✅ Respondiendo a Twilio con TwiML vacío")
+    print(f"   Status: processing")
+    print(f"   MessageSid: {message_sid}")
+    print(f"   S3 Key: {object_key}")
+    
+    return _response(200, twiml_response, content_type="text/xml")
+
+
+def _process_audio_sync(from_number: str, message_sid: str, audio_bytes: bytes, object_key: str):
+    """Procesa el audio de forma síncrona (usado como fallback o en invocación asíncrona)."""
+    print(f"\n{'='*80}")
+    print(f"PROCESAMIENTO DE AUDIO - MessageSid: {message_sid}")
+    print(f"{'='*80}\n")
+    
     # NODO 1: Análisis de emociones con ElevenLabs
     emotions = None
     if elevenlabs_client and audio_bytes:
@@ -295,22 +374,76 @@ def _handle_incoming_message(event: Dict[str, Any]) -> Dict[str, Any]:
             if CHAT_API_URL:
                 chat_response = _send_to_chat_api(transcription, message_sid)
             
-            # NODO 4: Enviar la transcripción, emociones y respuesta del chat de vuelta al usuario por WhatsApp
-            _send_whatsapp_message(from_number, transcription, emotions, chat_response)
-
-    return _response(200, {
-        "status": "ok",
-        "from": from_number,
-        "message_sid": message_sid,
-        "media_url": media_url,
-        "s3_bucket": AUDIO_BUCKET,
-        "s3_key": object_key,
-        "file_name": object_key,
-        "file_size_bytes": size_bytes,
-        "emotions": emotions,
-        "transcription": transcription,
-        "chat_response": chat_response if 'chat_response' in locals() else None,
-    })
+            # NODO 4: Procesar chunks y enviar mensajes por WhatsApp
+            if chat_response and isinstance(chat_response, dict):
+                response_text = chat_response.get('response_text', '')
+                
+                if response_text:
+                    # Dividir el texto por el separador de chunks
+                    chunks = response_text.split('\n\n---\n\n')
+                    print(f"📦 Respuesta dividida en {len(chunks)} chunks")
+                    
+                    # Procesar cada chunk
+                    for i, chunk in enumerate(chunks, 1):
+                        chunk = chunk.strip()
+                        if not chunk:
+                            continue
+                        
+                        print(f"\n{'='*60}")
+                        print(f"PROCESANDO CHUNK {i}/{len(chunks)}")
+                        print(f"{'='*60}")
+                        print(f"Texto: {chunk[:100]}...")
+                        
+                        # Generar audio con ElevenLabs para este chunk
+                        chunk_audio_bytes = None
+                        if elevenlabs_client:
+                            chunk_audio_bytes = _text_to_speech_elevenlabs(chunk, f"{message_sid}_chunk{i}")
+                        
+                        # Preparar datos del chunk
+                        chunk_data = {
+                            'response_text': chunk,
+                            'citations': chat_response.get('citations', []),
+                            'stores_used': chat_response.get('stores_used', [])
+                        }
+                        
+                        # Si se generó audio, subirlo a S3
+                        if chunk_audio_bytes:
+                            chunk_audio_key = f"twilio-whatsapp-audios/{message_sid}_chunk{i}_response.mp3"
+                            try:
+                                s3.put_object(
+                                    Bucket=AUDIO_BUCKET,
+                                    Key=chunk_audio_key,
+                                    Body=chunk_audio_bytes,
+                                    ContentType='audio/mpeg',
+                                    ACL='public-read'
+                                )
+                                audio_url = f"https://{AUDIO_BUCKET}.s3.amazonaws.com/{chunk_audio_key}"
+                                chunk_data['audio_url'] = audio_url
+                                chunk_data['s3_key'] = chunk_audio_key
+                                chunk_data['audio_size'] = len(chunk_audio_bytes)
+                                print(f"✅ Audio del chunk {i} guardado: {audio_url}")
+                            except Exception as e:
+                                print(f"❌ Error guardando audio del chunk {i}: {e}")
+                        
+                        # Enviar este chunk al usuario como mensaje independiente
+                        if chunk_data.get('audio_url'):
+                            # Enviar solo el audio sin texto adicional
+                            _send_chunk_audio(from_number, chunk_data.get('audio_url'), i, len(chunks))
+                        else:
+                            # Si no hay audio, enviar solo texto
+                            _send_chunk_text(from_number, chunk, i, len(chunks))
+                        
+                        print(f"✅ Chunk {i} enviado al usuario")
+                else:
+                    # Si no hay texto, enviar sin chunks
+                    _send_whatsapp_message(from_number, transcription, emotions, chat_response)
+            else:
+                # Si no hay respuesta del chat, enviar solo transcripción
+                _send_whatsapp_message(from_number, transcription, emotions, None)
+    
+    print(f"\n{'='*80}")
+    print(f"PROCESAMIENTO COMPLETADO - MessageSid: {message_sid}")
+    print(f"{'='*80}\n")
 
 
 @traceable(name="Download_Upload_S3", run_type="tool")
@@ -422,6 +555,150 @@ def _analyze_emotions_fallback(audio_bytes: bytes, message_sid: str) -> Optional
     except Exception as e:
         print(f"Error en análisis alternativo: {e}")
         return None
+
+
+@traceable(name="Text_To_Speech_ElevenLabs", run_type="llm", metadata={"provider": "elevenlabs"})
+def _text_to_speech_elevenlabs(text: str, message_sid: str) -> Optional[bytes]:
+    """Convierte texto a audio usando ElevenLabs Text-to-Speech.
+    
+    Divide el texto en chunks cortos para mejor calidad y velocidad,
+    luego concatena los audios generados.
+    
+    Args:
+        text: Texto completo a convertir en audio
+        message_sid: ID del mensaje para tracking
+    
+    Returns:
+        Audio bytes en formato MP3 o None si hay error
+    """
+    if not elevenlabs_client:
+        print("ElevenLabs client no configurado, saltando text-to-speech")
+        return None
+    
+    try:
+        print(f"\n{'='*80}")
+        print(f"CONVIRTIENDO TEXTO A AUDIO - MessageSid: {message_sid}")
+        print(f"{'='*80}")
+        print(f"📝 Texto completo: {len(text)} caracteres")
+        print(f"   Primeros 100 chars: {text[:100]}...")
+        
+        # Dividir el texto en chunks cortos (por oraciones/párrafos)
+        chunks = _split_text_into_chunks(text, max_chars=500)
+        print(f"📦 Texto dividido en {len(chunks)} chunks")
+        
+        # Usar la voz por defecto de ElevenLabs (Rachel - voz femenina profesional)
+        voice_id = "21m00Tcm4TlvDq8ikWAM"  # Rachel
+        
+        print(f"🎙️  Voz seleccionada: Rachel (ID: {voice_id})")
+        print(f"🔄 Generando audio para cada chunk...")
+        
+        # Generar audio para cada chunk
+        audio_chunks = []
+        for i, chunk in enumerate(chunks, 1):
+            print(f"   Chunk {i}/{len(chunks)}: {len(chunk)} caracteres")
+            
+            try:
+                # Generar el audio usando ElevenLabs
+                print(f"   🔄 Llamando a ElevenLabs API para chunk {i}...")
+                audio_generator = elevenlabs_client.text_to_speech.convert(
+                    voice_id=voice_id,
+                    text=chunk,
+                    model_id="eleven_multilingual_v2",  # Modelo multilingüe para español
+                    output_format="mp3_22050_32"  # MP3 optimizado para WhatsApp (menor tamaño)
+                )
+                
+                # Convertir el generador a bytes
+                print(f"   📥 Recibiendo bytes del chunk {i}...")
+                chunk_audio = b"".join(audio_generator)
+                
+                if not chunk_audio or len(chunk_audio) < 100:
+                    print(f"   ⚠️  Chunk {i} generó audio muy pequeño o vacío: {len(chunk_audio)} bytes")
+                    continue
+                
+                audio_chunks.append(chunk_audio)
+                print(f"   ✅ Chunk {i} generado: {len(chunk_audio)} bytes ({len(chunk_audio) / 1024:.2f} KB)")
+                
+            except Exception as e:
+                print(f"   ❌ Error en chunk {i}: {e}")
+                import traceback
+                traceback.print_exc()
+                # Continuar con los demás chunks
+                continue
+        
+        if not audio_chunks:
+            print("❌ No se pudo generar ningún audio")
+            print(f"{'='*80}\n")
+            return None
+        
+        # Concatenar todos los chunks de audio
+        print(f"🔗 Concatenando {len(audio_chunks)} chunks de audio...")
+        final_audio = _concatenate_mp3_chunks(audio_chunks)
+        audio_size = len(final_audio)
+        
+        print(f"✅ Audio completo generado exitosamente")
+        print(f"   Total de chunks: {len(audio_chunks)}")
+        print(f"   Tamaño final: {audio_size} bytes ({audio_size / 1024:.2f} KB)")
+        print(f"   Formato: MP3 (22.05kHz, 32kbps) - Optimizado para WhatsApp")
+        print(f"{'='*80}\n")
+        
+        return final_audio
+        
+    except Exception as e:
+        print(f"❌ Error generando audio con ElevenLabs: {e}")
+        print(f"{'='*80}\n")
+        import traceback
+        traceback.print_exc()
+        return None
+
+
+def _split_text_into_chunks(text: str, max_chars: int = 500) -> list:
+    """Divide el texto en chunks cortos respetando oraciones.
+    
+    Args:
+        text: Texto completo a dividir
+        max_chars: Máximo de caracteres por chunk
+    
+    Returns:
+        Lista de chunks de texto
+    """
+    # Dividir por oraciones (puntos, signos de interrogación, exclamación)
+    import re
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+    
+    chunks = []
+    current_chunk = ""
+    
+    for sentence in sentences:
+        # Si agregar esta oración excede el límite y ya hay contenido, crear nuevo chunk
+        if len(current_chunk) + len(sentence) > max_chars and current_chunk:
+            chunks.append(current_chunk.strip())
+            current_chunk = sentence
+        else:
+            # Agregar la oración al chunk actual
+            if current_chunk:
+                current_chunk += " " + sentence
+            else:
+                current_chunk = sentence
+    
+    # Agregar el último chunk si tiene contenido
+    if current_chunk.strip():
+        chunks.append(current_chunk.strip())
+    
+    return chunks
+
+
+def _concatenate_mp3_chunks(audio_chunks: list) -> bytes:
+    """Concatena múltiples chunks de audio MP3 en un solo archivo.
+    
+    Args:
+        audio_chunks: Lista de bytes de audio MP3
+    
+    Returns:
+        Audio MP3 concatenado
+    """
+    # Para MP3, la concatenación simple funciona en la mayoría de casos
+    # ya que cada chunk tiene sus propios headers
+    return b"".join(audio_chunks)
 
 
 @traceable(name="Transcribe_Audio_Whisper", run_type="llm", metadata={"provider": "openai", "model": "whisper-1"})
@@ -592,9 +869,75 @@ def _send_to_chat_api(query: str, message_sid: str) -> Optional[Dict[str, Any]]:
                 print(f"{'='*80}\n")
                 return None
         else:
-            # No hay audio, solo texto
-            print("⚠️  No se recibió audio en la respuesta, solo texto")
+            # No hay audio en base64, generar audio con ElevenLabs Text-to-Speech
+            print("⚠️  No se recibió audio en la respuesta, generando audio con ElevenLabs TTS...")
             
+            if response_text and elevenlabs_client:
+                # Generar audio del texto de respuesta usando ElevenLabs
+                tts_audio_bytes = _text_to_speech_elevenlabs(response_text, message_sid)
+                
+                if tts_audio_bytes:
+                    audio_size = len(tts_audio_bytes)
+                    print(f"✅ Audio TTS generado: {audio_size} bytes ({audio_size / 1024:.2f} KB)")
+                    
+                    # Validar tamaño del audio (WhatsApp tiene límite de 16MB, pero mejor mantenerlo bajo)
+                    max_audio_size = 5 * 1024 * 1024  # 5 MB límite seguro
+                    if audio_size > max_audio_size:
+                        print(f"⚠️  Audio demasiado grande ({audio_size / 1024 / 1024:.2f} MB), excede límite de {max_audio_size / 1024 / 1024:.0f} MB")
+                        print(f"   Enviando solo respuesta de texto...")
+                        # Continuar sin audio
+                    else:
+                        # Guardar el audio generado en S3
+                        chat_audio_key = f"twilio-whatsapp-audios/{message_sid}_chat_tts_response.mp3"
+                        try:
+                            print(f"📤 Subiendo audio TTS a S3: {chat_audio_key}")
+                            s3.put_object(
+                                Bucket=AUDIO_BUCKET,
+                                Key=chat_audio_key,
+                                Body=tts_audio_bytes,
+                                ContentType='audio/mpeg',
+                                ACL='public-read'
+                            )
+                            print(f"✅ Audio TTS guardado en S3: {chat_audio_key}")
+                            
+                            # Construir URL pública del audio
+                            audio_url = f"https://{AUDIO_BUCKET}.s3.amazonaws.com/{chat_audio_key}"
+                            
+                            print(f"🔗 URL pública del audio TTS: {audio_url}")
+                            print(f"   Tamaño: {audio_size} bytes ({audio_size / 1024:.2f} KB)")
+                            
+                            # Verificar que la URL es accesible desde Twilio
+                            print(f"🔍 Verificando accesibilidad del audio...")
+                            try:
+                                verify_response = requests.head(audio_url, timeout=5)
+                                if verify_response.status_code == 200:
+                                    print(f"   ✅ Audio accesible públicamente (HTTP {verify_response.status_code})")
+                                else:
+                                    print(f"   ⚠️  Audio no accesible (HTTP {verify_response.status_code})")
+                            except Exception as verify_error:
+                                print(f"   ⚠️  No se pudo verificar accesibilidad: {verify_error}")
+                            
+                            result = {
+                                "audio_url": audio_url,
+                                "s3_key": chat_audio_key,
+                                "audio_size": audio_size,
+                                "response_text": response_text,
+                                "citations": citations,
+                                "stores_used": stores_used,
+                                "audio_source": "elevenlabs_tts"  # Indicar que el audio fue generado por TTS
+                            }
+                            
+                            print("✅ RESPUESTA COMPLETA A RETORNAR (con audio TTS):")
+                            print(json.dumps(result, indent=2, ensure_ascii=False))
+                            print(f"{'='*80}\n")
+                            
+                            return result
+                            
+                        except Exception as e:
+                            print(f"❌ Error guardando audio TTS en S3: {e}")
+                            print(f"{'='*80}\n")
+            
+            # Fallback: retornar solo texto si no se pudo generar audio
             result = {
                 "response_text": response_text,
                 "citations": citations,
@@ -610,6 +953,54 @@ def _send_to_chat_api(query: str, message_sid: str) -> Optional[Dict[str, Any]]:
     except Exception as e:
         print(f"Error llamando al chat API: {e}")
         return None
+
+
+@traceable(name="Send_Chunk_Audio", run_type="tool", metadata={"provider": "twilio"})
+def _send_chunk_audio(to_number: str, audio_url: str, chunk_number: int, total_chunks: int) -> bool:
+    """Envía un chunk de audio como mensaje independiente."""
+    if not twilio_client:
+        print("Twilio client no configurado")
+        return False
+    
+    try:
+        print(f"📤 Enviando chunk {chunk_number}/{total_chunks} (audio) a {to_number}")
+        
+        twilio_message = twilio_client.messages.create(
+            from_=TWILIO_WHATSAPP_NUMBER,
+            media_url=[audio_url],
+            to=to_number
+        )
+        
+        print(f"✅ Chunk {chunk_number} enviado. SID: {twilio_message.sid}")
+        return True
+        
+    except Exception as e:
+        print(f"❌ Error enviando chunk {chunk_number}: {e}")
+        return False
+
+
+@traceable(name="Send_Chunk_Text", run_type="tool", metadata={"provider": "twilio"})
+def _send_chunk_text(to_number: str, text: str, chunk_number: int, total_chunks: int) -> bool:
+    """Envía un chunk de texto como mensaje independiente."""
+    if not twilio_client:
+        print("Twilio client no configurado")
+        return False
+    
+    try:
+        print(f"📤 Enviando chunk {chunk_number}/{total_chunks} (texto) a {to_number}")
+        
+        twilio_message = twilio_client.messages.create(
+            from_=TWILIO_WHATSAPP_NUMBER,
+            body=text,
+            to=to_number
+        )
+        
+        print(f"✅ Chunk {chunk_number} enviado. SID: {twilio_message.sid}")
+        return True
+        
+    except Exception as e:
+        print(f"❌ Error enviando chunk {chunk_number}: {e}")
+        return False
 
 
 @traceable(name="Send_Immediate_Confirmation", run_type="tool", metadata={"provider": "twilio"})
@@ -651,6 +1042,12 @@ def _send_whatsapp_message(to_number: str, message: str, emotions: Optional[Dict
             
             audio_url = chat_response.get('audio_url')
             response_text = chat_response.get('response_text', '')
+            audio_source = chat_response.get('audio_source', 'unknown')
+            
+            print(f"📋 Detalles del audio a enviar:")
+            print(f"   Audio URL: {audio_url}")
+            print(f"   Audio source: {audio_source}")
+            print(f"   Response text length: {len(response_text)} caracteres")
             
             # Construir el mensaje con el texto de respuesta (limitado a 1000 caracteres)
             body_message = "🎙️ *Respuesta de nuestro equipo legal:*\n\n"
@@ -662,6 +1059,12 @@ def _send_whatsapp_message(to_number: str, message: str, emotions: Optional[Dict
             
             body_message += "🔊 *Escucha la respuesta completa en el audio adjunto*"
             
+            print(f"📤 Enviando mensaje a Twilio...")
+            print(f"   From: {TWILIO_WHATSAPP_NUMBER}")
+            print(f"   To: {to_number}")
+            print(f"   Media URL: {audio_url}")
+            print(f"   Body length: {len(body_message)} caracteres")
+            
             # Enviar mensaje con el audio
             twilio_message = twilio_client.messages.create(
                 from_=TWILIO_WHATSAPP_NUMBER,
@@ -670,8 +1073,10 @@ def _send_whatsapp_message(to_number: str, message: str, emotions: Optional[Dict
                 to=to_number
             )
             
-            print(f"✅ Audio enviado exitosamente. SID: {twilio_message.sid}")
-            print(f"   Audio URL: {audio_url[:100]}...")
+            print(f"✅ Mensaje enviado a Twilio exitosamente")
+            print(f"   Twilio SID: {twilio_message.sid}")
+            print(f"   Twilio Status: {twilio_message.status}")
+            print(f"   Audio URL enviada: {audio_url[:100]}...")
             print(f"   Texto incluido: {len(response_text)} caracteres")
             return True
         
