@@ -191,7 +191,12 @@ def _handle_incoming_message(event: Dict[str, Any]) -> Dict[str, Any]:
     # API Gateway puede codificar el body en Base64
     if event.get("isBase64Encoded"):
         print("DEBUG: Body está en Base64, decodificando...")
-        body_str = base64.b64decode(body_str).decode("utf-8")
+        try:
+            body_str = base64.b64decode(body_str).decode("utf-8")
+        except UnicodeDecodeError:
+            # Si falla UTF-8, intentar con latin-1 que acepta todos los bytes
+            print("DEBUG: UTF-8 falló, usando latin-1...")
+            body_str = base64.b64decode(body_str).decode("latin-1")
     
     print(f"DEBUG: Body recibido (primeros 500 chars): {body_str[:500]}")
     
