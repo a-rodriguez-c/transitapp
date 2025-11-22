@@ -42,19 +42,136 @@ def _response(status_code: int, body: Dict[str, Any]) -> Dict[str, Any]:
 
 @traceable(name="WhatsApp_Audio_Handler", run_type="chain")
 def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
-    """Handler principal para el webhook de WhatsApp vía Twilio.
+    """Handler principal para el webhook de WhatsApp vía Twilio y endpoint de análisis directo.
 
-    Twilio envía las peticiones como application/x-www-form-urlencoded.
-    Nos enfocamos en POST: si trae media de tipo audio, se descarga y se sube a S3.
+    Soporta:
+    - POST /webhook: Webhook de Twilio (application/x-www-form-urlencoded)
+    - POST /analyze-audio: Análisis directo de audio binario
     """
 
     http_method = event.get("requestContext", {}).get("http", {}).get("method") or event.get("httpMethod")
+    path = event.get("requestContext", {}).get("http", {}).get("path") or event.get("path", "")
 
     if http_method == "POST":
-        return _handle_incoming_message(event)
+        # Ruta para análisis directo de audio
+        if "/analyze-audio" in path:
+            return _handle_direct_audio_analysis(event)
+        # Ruta para webhook de Twilio
+        else:
+            return _handle_incoming_message(event)
 
     # Para otros métodos devolvemos 200 para que Twilio no reintente innecesariamente
     return _response(200, {"message": "ok"})
+
+
+@traceable(name="Direct_Audio_Analysis", run_type="chain")
+def _handle_direct_audio_analysis(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Maneja el análisis directo de audio binario sin pasar por Twilio.
+    
+    Espera el audio como binario en el body (base64 encoded por API Gateway).
+    Ejecuta el mismo flujo: análisis de emociones + transcripción.
+    Retorna el mensaje formateado que se enviaría por WhatsApp.
+    """
+    
+    if not AUDIO_BUCKET:
+        return _response(500, {"message": "AUDIO_BUCKET (bucket S3) no configurado"})
+    
+    try:
+        # El body viene en base64 desde API Gateway
+        body_str = event.get("body", "")
+        is_base64 = event.get("isBase64Encoded", False)
+        
+        if is_base64:
+            import base64
+            audio_bytes = base64.b64decode(body_str)
+        else:
+            audio_bytes = body_str.encode('utf-8') if isinstance(body_str, str) else body_str
+        
+        if not audio_bytes:
+            return _response(400, {"message": "No se recibió audio en el body"})
+        
+        print(f"Audio recibido: tamaño={len(audio_bytes)} bytes")
+        
+        # Generar un ID único para este análisis
+        import uuid
+        analysis_id = str(uuid.uuid4())
+        
+        # Guardar el audio en S3 (opcional, para auditoría)
+        object_key = f"direct-analysis/{analysis_id}.ogg"
+        try:
+            s3.put_object(
+                Bucket=AUDIO_BUCKET, 
+                Key=object_key, 
+                Body=audio_bytes, 
+                ContentType="audio/ogg"
+            )
+            print(f"Audio guardado en S3: {object_key}")
+        except Exception as e:
+            print(f"Error guardando audio en S3: {e}")
+        
+        # NODO 1: Análisis de emociones con ElevenLabs
+        emotions = None
+        if elevenlabs_client:
+            emotions = _analyze_emotions_elevenlabs(audio_bytes, analysis_id)
+            if emotions:
+                print(f"Emociones detectadas: {emotions}")
+        
+        # NODO 2: Transcripción con OpenAI Whisper
+        transcription = None
+        if openai_client:
+            transcription = _transcribe_audio(audio_bytes, analysis_id)
+            if transcription:
+                print(f"Transcripción: {transcription}")
+        
+        if not transcription:
+            return _response(500, {"message": "No se pudo transcribir el audio"})
+        
+        # Formatear el mensaje igual que en WhatsApp
+        formatted_message = f"📝 *Transcripción de tu audio:*\n\n{transcription}"
+        
+        # Agregar análisis de emociones si está disponible
+        if emotions:
+            formatted_message += "\n\n🎭 *Análisis de Emociones:*\n"
+            
+            # Ordenar emociones por valor descendente
+            sorted_emotions = sorted(emotions.items(), key=lambda x: x[1], reverse=True)
+            
+            # Mostrar las 3 emociones principales
+            top_emotions = sorted_emotions[:3]
+            
+            emotion_emojis = {
+                "alegría": "😊",
+                "tristeza": "😢",
+                "enojo": "😠",
+                "miedo": "😨",
+                "sorpresa": "😲",
+                "disgusto": "🤢",
+                "estrés": "😰",
+                "calma": "😌",
+                "duda": "🤔",
+                "frustración": "😤",
+                "seguridad": "😎"
+            }
+            
+            for emotion, value in top_emotions:
+                emoji = emotion_emojis.get(emotion.lower(), "•")
+                percentage = value * 100
+                formatted_message += f"\n{emoji} {emotion.capitalize()}: {percentage:.1f}%"
+        
+        return _response(200, {
+            "status": "success",
+            "analysis_id": analysis_id,
+            "message": formatted_message,
+            "transcription": transcription,
+            "emotions": emotions,
+            "s3_key": object_key
+        })
+        
+    except Exception as e:
+        print(f"Error en análisis directo: {e}")
+        import traceback
+        traceback.print_exc()
+        return _response(500, {"message": "Error procesando audio", "error": str(e)})
 
 
 @traceable(name="Process_Audio_Message", run_type="chain")
