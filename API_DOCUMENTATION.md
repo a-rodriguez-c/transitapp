@@ -21,15 +21,15 @@ Este endpoint recibe mensajes de WhatsApp vía Twilio, procesa audios y envía l
 ### 2. POST /analyze-audio
 **Análisis directo de audio**
 
-Este endpoint recibe audio binario y retorna el análisis completo sin enviar mensajes de WhatsApp.
+Este endpoint recibe audio binario directamente y retorna el análisis completo sin enviar mensajes de WhatsApp.
 
 #### Request
 
 **Method:** `POST`
 
-**Content-Type:** `audio/ogg` (o cualquier formato de audio soportado)
+**Content-Type:** `audio/ogg` (o cualquier formato de audio soportado: mp3, wav, m4a, etc.)
 
-**Body:** Audio binario (raw bytes)
+**Body:** Audio binario (raw bytes) - NO base64, enviar el archivo directamente
 
 **Ejemplo con cURL:**
 ```bash
@@ -74,6 +74,12 @@ fetch(url, {
 .then(res => res.json())
 .then(data => console.log(data));
 ```
+
+**⚠️ Nota Importante:**
+- Envía el archivo de audio **directamente como binario** (raw bytes)
+- **NO** codifiques el audio en base64 antes de enviarlo
+- API Gateway se encarga automáticamente de la codificación base64 internamente
+- El Content-Type debe ser el tipo MIME del audio (audio/ogg, audio/mpeg, etc.)
 
 #### Response
 

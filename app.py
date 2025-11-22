@@ -77,18 +77,34 @@ def _handle_direct_audio_analysis(event: Dict[str, Any]) -> Dict[str, Any]:
         return _response(500, {"message": "AUDIO_BUCKET (bucket S3) no configurado"})
     
     try:
-        # El body viene en base64 desde API Gateway
+        # API Gateway codifica el body binario en base64 automáticamente
         body_str = event.get("body", "")
         is_base64 = event.get("isBase64Encoded", False)
         
-        if is_base64:
-            import base64
-            audio_bytes = base64.b64decode(body_str)
-        else:
-            audio_bytes = body_str.encode('utf-8') if isinstance(body_str, str) else body_str
+        print(f"DEBUG: isBase64Encoded={is_base64}, body_length={len(body_str) if body_str else 0}")
         
-        if not audio_bytes:
-            return _response(400, {"message": "No se recibió audio en el body"})
+        # Decodificar el audio binario
+        if is_base64 and body_str:
+            # API Gateway envió el binario como base64
+            audio_bytes = base64.b64decode(body_str)
+        elif isinstance(body_str, str) and body_str:
+            # Intentar decodificar como base64 aunque no esté marcado
+            try:
+                audio_bytes = base64.b64decode(body_str)
+            except Exception:
+                # Si falla, asumir que es texto y convertir a bytes
+                audio_bytes = body_str.encode('utf-8')
+        elif isinstance(body_str, bytes):
+            # Ya es binario
+            audio_bytes = body_str
+        else:
+            audio_bytes = b""
+        
+        if not audio_bytes or len(audio_bytes) < 100:
+            return _response(400, {
+                "message": "No se recibió audio válido en el body",
+                "received_bytes": len(audio_bytes) if audio_bytes else 0
+            })
         
         print(f"Audio recibido: tamaño={len(audio_bytes)} bytes")
         
