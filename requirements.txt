@@ -1,0 +1,4 @@
+boto3
+requests
+twilio
+openai>=1.0.0
