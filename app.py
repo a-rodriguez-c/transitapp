@@ -110,6 +110,10 @@ def _handle_incoming_message(event: Dict[str, Any]) -> Dict[str, Any]:
     if not downloaded:
         return _response(500, {"status": "error", "message": "No se pudo descargar/subir el audio"})
 
+    # MENSAJE INMEDIATO: Enviar confirmación de recepción
+    immediate_message = "✅ Hemos recibido tu audio. Estamos validando con nuestros abogados para apoyarte en esa solicitud. Te responderemos en breve."
+    _send_immediate_confirmation(from_number, immediate_message)
+
     # NODO 1: Análisis de emociones con ElevenLabs
     emotions = None
     if elevenlabs_client and audio_bytes:
@@ -306,6 +310,31 @@ def _transcribe_audio(audio_bytes: bytes, message_sid: str) -> Optional[str]:
         return None
 
 
+@traceable(name="Send_Immediate_Confirmation", run_type="tool", metadata={"provider": "twilio"})
+def _send_immediate_confirmation(to_number: str, message: str) -> bool:
+    """Envía un mensaje inmediato de confirmación al usuario."""
+    if not twilio_client:
+        print("Twilio client no configurado, no se puede enviar mensaje")
+        return False
+    
+    try:
+        print(f"Enviando confirmación inmediata por WhatsApp a {to_number}...")
+        
+        # Enviar el mensaje usando Twilio
+        twilio_message = twilio_client.messages.create(
+            from_=TWILIO_WHATSAPP_NUMBER,
+            body=message,
+            to=to_number
+        )
+        
+        print(f"Confirmación enviada exitosamente. SID: {twilio_message.sid}")
+        return True
+        
+    except Exception as e:
+        print(f"Error enviando confirmación de WhatsApp: {e}")
+        return False
+
+
 @traceable(name="Send_WhatsApp_Response", run_type="tool", metadata={"provider": "twilio"})
 def _send_whatsapp_message(to_number: str, message: str, emotions: Optional[Dict[str, float]] = None) -> bool:
     """Envía un mensaje de WhatsApp al usuario usando Twilio con transcripción y análisis de emociones."""
@@ -316,8 +345,8 @@ def _send_whatsapp_message(to_number: str, message: str, emotions: Optional[Dict
     try:
         print(f"Enviando transcripción y emociones por WhatsApp a {to_number}...")
         
-        # Formatear el mensaje con la transcripción
-        formatted_message = f"📝 *Transcripción de tu audio:*\n\n{message}"
+        # Formatear el mensaje con la transcripción como respuesta de los abogados
+        formatted_message = f"⚖️ *Respuesta de nuestro equipo legal:*\n\nHemos analizado tu solicitud:\n\n📝 *Transcripción:*\n{message}"
         
         # Agregar análisis de emociones si está disponible
         if emotions:
