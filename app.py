@@ -9,6 +9,7 @@ import boto3
 import requests
 from openai import OpenAI
 from elevenlabs import ElevenLabs
+from twilio.rest import Client
 
 s3 = boto3.client("s3")
 
@@ -16,6 +17,7 @@ AUDIO_BUCKET = os.getenv("AUDIO_BUCKET")  # nombre del bucket de S3 donde se gua
 
 TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID")
 TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN")
+TWILIO_WHATSAPP_NUMBER = os.getenv("TWILIO_WHATSAPP_NUMBER", "whatsapp:+14155238886")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY")
 
@@ -24,6 +26,9 @@ openai_client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
 
 # Cliente de ElevenLabs para análisis de emociones
 elevenlabs_client = ElevenLabs(api_key=ELEVENLABS_API_KEY) if ELEVENLABS_API_KEY else None
+
+# Cliente de Twilio para enviar mensajes
+twilio_client = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN) if TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN else None
 
 
 def _response(status_code: int, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -140,6 +145,9 @@ def _handle_incoming_message(event: Dict[str, Any]) -> Dict[str, Any]:
                 print(f"Transcripción guardada en S3: {transcription_key}")
             except Exception as e:
                 print(f"Error guardando transcripción en S3: {e}")
+            
+            # NODO 3: Enviar la transcripción de vuelta al usuario por WhatsApp
+            _send_whatsapp_message(from_number, transcription)
 
     return _response(200, {
         "status": "ok",
@@ -289,3 +297,30 @@ def _transcribe_audio(audio_bytes: bytes, message_sid: str) -> Optional[str]:
     except Exception as e:
         print(f"Error transcribiendo audio: {e}")
         return None
+
+
+def _send_whatsapp_message(to_number: str, message: str) -> bool:
+    """Envía un mensaje de WhatsApp al usuario usando Twilio."""
+    if not twilio_client:
+        print("Twilio client no configurado, no se puede enviar mensaje")
+        return False
+    
+    try:
+        print(f"Enviando transcripción por WhatsApp a {to_number}...")
+        
+        # Formatear el mensaje con la transcripción
+        formatted_message = f"📝 *Transcripción de tu audio:*\n\n{message}"
+        
+        # Enviar el mensaje usando Twilio
+        twilio_message = twilio_client.messages.create(
+            from_=TWILIO_WHATSAPP_NUMBER,
+            body=formatted_message,
+            to=to_number
+        )
+        
+        print(f"Mensaje enviado exitosamente. SID: {twilio_message.sid}")
+        return True
+        
+    except Exception as e:
+        print(f"Error enviando mensaje de WhatsApp: {e}")
+        return False
