@@ -6,7 +6,7 @@ import json
 import requests
 
 # Configuración
-CHAT_API_URL = "http://10.16.251.166:8000"
+CHAT_API_URL = "https://unverificative-erlinda-unarguably.ngrok-free.dev/"
 TEST_QUERY = "¿Cuáles son los límites de velocidad en vías rurales Colombia?"
 
 def test_chat_api():
@@ -80,7 +80,7 @@ def test_chat_api():
     except requests.exceptions.ConnectionError as e:
         print(f"❌ Error de conexión: {e}")
         print("\n⚠️  Verifica que:")
-        print("   1. El servidor esté corriendo en http://10.16.251.166:8000")
+        print("   1. El servidor esté corriendo en hhttps://unverificative-erlinda-unarguably.ngrok-free.dev/")
         print("   2. El endpoint /api/chat esté disponible")
         print("   3. No haya firewall bloqueando la conexión")
         

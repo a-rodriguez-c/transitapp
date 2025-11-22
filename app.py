@@ -333,34 +333,64 @@ def _send_to_chat_api(query: str, message_sid: str) -> Optional[Dict[str, Any]]:
         return None
     
     try:
-        print(f"Enviando transcripción al chat API para {message_sid}...")
+        print(f"\n{'='*80}")
+        print(f"ENVIANDO REQUEST AL CHAT API - MessageSid: {message_sid}")
+        print(f"{'='*80}")
         
         # Construir el payload según la especificación del API
         payload = {
             "query": query,
-            "response_format": "text",  # Usar formato texto por defecto
-            # store_names es opcional, si no se especifica usa los primeros 4 disponibles
+            "response_format": "audio",
+            "store_names": ["fileSearchStores/storeley2251-eatimiu7q04u"]
         }
         
         # Construir la URL completa del endpoint
         chat_endpoint = f"{CHAT_API_URL.rstrip('/')}/api/chat"
         
-        print(f"Llamando a {chat_endpoint} con query: {query[:100]}...")
+        # Headers
+        headers = {"Content-Type": "application/json"}
+        
+        # LOG DETALLADO DEL REQUEST
+        print(f"\n📍 URL: {chat_endpoint}")
+        print(f"\n📋 Headers:")
+        for key, value in headers.items():
+            print(f"  {key}: {value}")
+        
+        print(f"\n📦 Payload (JSON):")
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        
+        print(f"\n🔧 Comando cURL equivalente:")
+        curl_command = f"curl --location '{chat_endpoint}' \\\n"
+        for key, value in headers.items():
+            curl_command += f"--header '{key}: {value}' \\\n"
+        curl_command += f"--data '{json.dumps(payload, ensure_ascii=False)}'"
+        print(curl_command)
+        
+        print(f"\n🔄 Enviando request...")
         
         # Hacer la petición POST al endpoint
         response = requests.post(
             chat_endpoint,
             json=payload,
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             timeout=30
         )
         
+        print(f"\n✅ Status Code: {response.status_code}")
+        print(f"⏱️  Tiempo de respuesta: {response.elapsed.total_seconds():.2f}s")
+        
         if response.status_code != 200:
-            print(f"Error en chat API: {response.status_code} - {response.text}")
+            print(f"\n❌ ERROR en chat API:")
+            print(f"Status Code: {response.status_code}")
+            print(f"Response Body: {response.text}")
+            print(f"{'='*80}\n")
             return None
         
         response_data = response.json()
-        print(f"Respuesta del chat API recibida para {message_sid}")
+        
+        print(f"\n📥 Respuesta del Chat API:")
+        print(json.dumps(response_data, indent=2, ensure_ascii=False))
+        print(f"{'='*80}\n")
         
         # Guardar la respuesta del chat en S3
         chat_response_key = f"twilio-whatsapp-audios/{message_sid}_chat_response.json"
