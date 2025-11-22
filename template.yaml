@@ -1,0 +1,81 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: SAM template para Lambda que recibe webhooks de WhatsApp vía Twilio y guarda audios en S3.
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Timeout: 120
+    MemorySize: 512
+
+Resources:
+  WhatsAppWebhookFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: app.lambda_handler
+      Description: Lambda que recibe webhooks de WhatsApp y guarda audios en S3.
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref AudioBucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource:
+                - !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/whatsapp/*"
+            - Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource:
+                - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-WhatsAppWebhookFunction-*"
+      Environment:
+        Variables:
+          AUDIO_BUCKET: !Ref AudioBucket
+          TWILIO_ACCOUNT_SID: "REPLACE_WITH_YOUR_TWILIO_ACCOUNT_SID"
+          TWILIO_AUTH_TOKEN: "REPLACE_WITH_YOUR_TWILIO_AUTH_TOKEN"
+          TWILIO_WHATSAPP_NUMBER: "whatsapp:+14155238886"
+          OPENAI_API_KEY: "REPLACE_WITH_YOUR_OPENAI_API_KEY"
+          ELEVENLABS_API_KEY: "REPLACE_WITH_YOUR_ELEVENLABS_API_KEY"
+          CHAT_API_URL: "https://your-chat-api-url.ngrok-free.dev/"
+          LANGCHAIN_API_KEY: "REPLACE_WITH_YOUR_LANGCHAIN_API_KEY"
+          LANGCHAIN_TRACING_V2: "true"
+          LANGCHAIN_PROJECT: "whatsapp-audio-transcription"
+      Events:
+        ApiWebhook:
+          Type: HttpApi
+          Properties:
+            Path: /webhook
+            Method: ANY
+        ApiAnalyzeAudio:
+          Type: HttpApi
+          Properties:
+            Path: /analyze-audio
+            Method: POST
+
+  AudioBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "whatsapp-audio-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+
+Outputs:
+  AudioBucketName:
+    Description: Nombre del bucket donde se guardan los audios.
+    Value: !Ref AudioBucket
+
+  ApiEndpoint:
+    Description: URL base del HttpApi para configurar en el Webhook de Meta (añadir /webhook)
+    Value: !Sub "https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+
+  WebhookEndpoint:
+    Description: Endpoint completo del webhook de Twilio
+    Value: !Sub "https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com/webhook"
+
+  AnalyzeAudioEndpoint:
+    Description: Endpoint para análisis directo de audio (POST con audio binario)
+    Value: !Sub "https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com/analyze-audio"
