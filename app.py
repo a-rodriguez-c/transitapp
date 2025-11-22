@@ -21,6 +21,7 @@ TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN")
 TWILIO_WHATSAPP_NUMBER = os.getenv("TWILIO_WHATSAPP_NUMBER", "whatsapp:+14155238886")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY")
+CHAT_API_URL = os.getenv("CHAT_API_URL")  # URL del API de chat para consultas de tránsito
 
 # Cliente de OpenAI para transcripción
 openai_client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
@@ -153,8 +154,13 @@ def _handle_incoming_message(event: Dict[str, Any]) -> Dict[str, Any]:
             except Exception as e:
                 print(f"Error guardando transcripción en S3: {e}")
             
-            # NODO 3: Enviar la transcripción y emociones de vuelta al usuario por WhatsApp
-            _send_whatsapp_message(from_number, transcription, emotions)
+            # NODO 3: Enviar la transcripción al endpoint /api/chat
+            chat_response = None
+            if CHAT_API_URL:
+                chat_response = _send_to_chat_api(transcription, message_sid)
+            
+            # NODO 4: Enviar la transcripción, emociones y respuesta del chat de vuelta al usuario por WhatsApp
+            _send_whatsapp_message(from_number, transcription, emotions, chat_response)
 
     return _response(200, {
         "status": "ok",
@@ -167,6 +173,7 @@ def _handle_incoming_message(event: Dict[str, Any]) -> Dict[str, Any]:
         "file_size_bytes": size_bytes,
         "emotions": emotions,
         "transcription": transcription,
+        "chat_response": chat_response if 'chat_response' in locals() else None,
     })
 
 
@@ -310,6 +317,71 @@ def _transcribe_audio(audio_bytes: bytes, message_sid: str) -> Optional[str]:
         return None
 
 
+@traceable(name="Send_To_Chat_API", run_type="tool", metadata={"provider": "chat_api"})
+def _send_to_chat_api(query: str, message_sid: str) -> Optional[Dict[str, Any]]:
+    """Envía la transcripción al endpoint /api/chat para obtener respuesta sobre tránsito.
+    
+    Args:
+        query: Pregunta sobre tránsito (transcripción del audio)
+        message_sid: ID del mensaje para tracking
+    
+    Returns:
+        Respuesta del API de chat o None si hay error
+    """
+    if not CHAT_API_URL:
+        print("CHAT_API_URL no configurado, saltando consulta al chat API")
+        return None
+    
+    try:
+        print(f"Enviando transcripción al chat API para {message_sid}...")
+        
+        # Construir el payload según la especificación del API
+        payload = {
+            "query": query,
+            "response_format": "text",  # Usar formato texto por defecto
+            # store_names es opcional, si no se especifica usa los primeros 4 disponibles
+        }
+        
+        # Construir la URL completa del endpoint
+        chat_endpoint = f"{CHAT_API_URL.rstrip('/')}/api/chat"
+        
+        print(f"Llamando a {chat_endpoint} con query: {query[:100]}...")
+        
+        # Hacer la petición POST al endpoint
+        response = requests.post(
+            chat_endpoint,
+            json=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=30
+        )
+        
+        if response.status_code != 200:
+            print(f"Error en chat API: {response.status_code} - {response.text}")
+            return None
+        
+        response_data = response.json()
+        print(f"Respuesta del chat API recibida para {message_sid}")
+        
+        # Guardar la respuesta del chat en S3
+        chat_response_key = f"twilio-whatsapp-audios/{message_sid}_chat_response.json"
+        try:
+            s3.put_object(
+                Bucket=AUDIO_BUCKET,
+                Key=chat_response_key,
+                Body=json.dumps(response_data, indent=2).encode('utf-8'),
+                ContentType='application/json'
+            )
+            print(f"Respuesta del chat guardada en S3: {chat_response_key}")
+        except Exception as e:
+            print(f"Error guardando respuesta del chat en S3: {e}")
+        
+        return response_data
+        
+    except Exception as e:
+        print(f"Error llamando al chat API: {e}")
+        return None
+
+
 @traceable(name="Send_Immediate_Confirmation", run_type="tool", metadata={"provider": "twilio"})
 def _send_immediate_confirmation(to_number: str, message: str) -> bool:
     """Envía un mensaje inmediato de confirmación al usuario."""
@@ -336,8 +408,8 @@ def _send_immediate_confirmation(to_number: str, message: str) -> bool:
 
 
 @traceable(name="Send_WhatsApp_Response", run_type="tool", metadata={"provider": "twilio"})
-def _send_whatsapp_message(to_number: str, message: str, emotions: Optional[Dict[str, float]] = None) -> bool:
-    """Envía un mensaje de WhatsApp al usuario usando Twilio con transcripción y análisis de emociones."""
+def _send_whatsapp_message(to_number: str, message: str, emotions: Optional[Dict[str, float]] = None, chat_response: Optional[Dict[str, Any]] = None) -> bool:
+    """Envía un mensaje de WhatsApp al usuario usando Twilio con transcripción, análisis de emociones y respuesta del chat."""
     if not twilio_client:
         print("Twilio client no configurado, no se puede enviar mensaje")
         return False
@@ -345,8 +417,17 @@ def _send_whatsapp_message(to_number: str, message: str, emotions: Optional[Dict
     try:
         print(f"Enviando transcripción y emociones por WhatsApp a {to_number}...")
         
-        # Formatear el mensaje con la transcripción como respuesta de los abogados
-        formatted_message = f"⚖️ *Respuesta de nuestro equipo legal:*\n\nHemos analizado tu solicitud:\n\n📝 *Transcripción:*\n{message}"
+        # Formatear el mensaje con la transcripción y respuesta del chat
+        formatted_message = f"⚖️ *Respuesta de nuestro equipo legal:*\n\nHemos analizado tu solicitud:\n\n📝 *Tu consulta:*\n{message}"
+        
+        # Agregar respuesta del chat API si está disponible
+        if chat_response:
+            # Extraer la respuesta del chat según la estructura del API
+            # Ajustar según la estructura real de la respuesta
+            if isinstance(chat_response, dict):
+                # Intentar extraer el texto de respuesta de diferentes posibles campos
+                answer = chat_response.get('answer') or chat_response.get('response') or chat_response.get('text') or str(chat_response)
+                formatted_message += f"\n\n💬 *Respuesta del sistema:*\n{answer}"
         
         # Agregar análisis de emociones si está disponible
         if emotions:
@@ -376,6 +457,9 @@ def _send_whatsapp_message(to_number: str, message: str, emotions: Optional[Dict
                 emoji = emotion_emojis.get(emotion.lower(), "•")
                 percentage = value * 100
                 formatted_message += f"\n{emoji} {emotion.capitalize()}: {percentage:.1f}%"
+        
+        # Agregar mensaje de cierre
+        formatted_message += "\n\nℹ️ Si necesitas más información, envíanos otro mensaje de audio."
         
         # Enviar el mensaje usando Twilio
         twilio_message = twilio_client.messages.create(
