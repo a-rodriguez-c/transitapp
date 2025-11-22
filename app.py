@@ -143,46 +143,44 @@ def _handle_direct_audio_analysis(event: Dict[str, Any]) -> Dict[str, Any]:
         if not transcription:
             return _response(500, {"message": "No se pudo transcribir el audio"})
         
-        # Formatear el mensaje igual que en WhatsApp
-        formatted_message = f"📝 *Transcripción de tu audio:*\n\n{transcription}"
+        # NODO 3: Enviar la transcripción al endpoint /api/chat
+        chat_response = None
+        if CHAT_API_URL:
+            chat_response = _send_to_chat_api(transcription, analysis_id)
         
-        # Agregar análisis de emociones si está disponible
-        if emotions:
-            formatted_message += "\n\n🎭 *Análisis de Emociones:*\n"
-            
-            # Ordenar emociones por valor descendente
-            sorted_emotions = sorted(emotions.items(), key=lambda x: x[1], reverse=True)
-            
-            # Mostrar las 3 emociones principales
-            top_emotions = sorted_emotions[:3]
-            
-            emotion_emojis = {
-                "alegría": "😊",
-                "tristeza": "😢",
-                "enojo": "😠",
-                "miedo": "😨",
-                "sorpresa": "😲",
-                "disgusto": "🤢",
-                "estrés": "😰",
-                "calma": "😌",
-                "duda": "🤔",
-                "frustración": "😤",
-                "seguridad": "😎"
-            }
-            
-            for emotion, value in top_emotions:
-                emoji = emotion_emojis.get(emotion.lower(), "•")
-                percentage = value * 100
-                formatted_message += f"\n{emoji} {emotion.capitalize()}: {percentage:.1f}%"
-        
-        return _response(200, {
+        # Construir respuesta completa
+        response_data = {
             "status": "success",
             "analysis_id": analysis_id,
-            "message": formatted_message,
             "transcription": transcription,
             "emotions": emotions,
             "s3_key": object_key
-        })
+        }
+        
+        # Si hay respuesta del chat, incluir todos los detalles
+        if chat_response and isinstance(chat_response, dict):
+            chat_data = {
+                "response_text": chat_response.get("response_text"),
+                "citations": chat_response.get("citations", []),
+                "stores_used": chat_response.get("stores_used", [])
+            }
+            
+            # Si hay audio, incluir la URL y detalles
+            if chat_response.get("audio_url"):
+                chat_data["audio_url"] = chat_response.get("audio_url")
+                chat_data["audio_s3_key"] = chat_response.get("s3_key")
+                chat_data["audio_size"] = chat_response.get("audio_size")
+                print("✅ Respuesta completa con audio y texto del chat API")
+            else:
+                print("✅ Respuesta completa con texto del chat API (sin audio)")
+            
+            response_data["chat_response"] = chat_data
+        
+        print(f"\n📤 RESPUESTA FINAL DEL ENDPOINT /analyze-audio:")
+        print(json.dumps(response_data, indent=2, ensure_ascii=False))
+        print(f"{'='*80}\n")
+        
+        return _response(200, response_data)
         
     except Exception as e:
         print(f"Error en análisis directo: {e}")
@@ -516,6 +514,7 @@ def _send_to_chat_api(query: str, message_sid: str) -> Optional[Dict[str, Any]]:
         
         print(f"\n✅ Status Code: {response.status_code}")
         print(f"⏱️  Tiempo de respuesta: {response.elapsed.total_seconds():.2f}s")
+        print(f"📦 Content-Type: {response.headers.get('Content-Type', 'N/A')}")
         
         if response.status_code != 200:
             print(f"\n❌ ERROR en chat API:")
@@ -524,26 +523,89 @@ def _send_to_chat_api(query: str, message_sid: str) -> Optional[Dict[str, Any]]:
             print(f"{'='*80}\n")
             return None
         
+        # El endpoint retorna un JSON con audio_base64 o response_text
         response_data = response.json()
         
         print(f"\n📥 Respuesta del Chat API:")
         print(json.dumps(response_data, indent=2, ensure_ascii=False))
+        
+        # LOG DETALLADO DE LA RESPUESTA
+        response_text = response_data.get("response_text", "")
+        citations = response_data.get("citations", [])
+        stores_used = response_data.get("stores_used", [])
+        audio_base64 = response_data.get("audio_base64")
+        
+        print(f"\n📋 DETALLES DE LA RESPUESTA:")
+        print(f"  📝 Texto de respuesta: {len(response_text)} caracteres")
+        if response_text:
+            print(f"     Primeros 200 chars: {response_text[:200]}...")
+        print(f"  📚 Citations: {len(citations)} items")
+        print(f"  🗄️  Stores usados: {stores_used}")
+        print(f"  🎵 Audio base64: {'SÍ' if audio_base64 else 'NO'}")
+        if audio_base64:
+            print(f"     Tamaño base64: {len(audio_base64)} caracteres")
         print(f"{'='*80}\n")
         
-        # Guardar la respuesta del chat en S3
-        chat_response_key = f"twilio-whatsapp-audios/{message_sid}_chat_response.json"
-        try:
-            s3.put_object(
-                Bucket=AUDIO_BUCKET,
-                Key=chat_response_key,
-                Body=json.dumps(response_data, indent=2).encode('utf-8'),
-                ContentType='application/json'
-            )
-            print(f"Respuesta del chat guardada en S3: {chat_response_key}")
-        except Exception as e:
-            print(f"Error guardando respuesta del chat en S3: {e}")
-        
-        return response_data
+        # Verificar si hay audio en base64
+        if audio_base64:
+            # Decodificar el audio de base64
+            audio_bytes = base64.b64decode(audio_base64)
+            audio_size = len(audio_bytes)
+            
+            print(f"📥 Audio decodificado de base64:")
+            print(f"  Tamaño: {audio_size} bytes ({audio_size / 1024:.2f} KB)")
+            
+            # Guardar el audio en S3 con ACL público para que Twilio pueda acceder
+            chat_audio_key = f"twilio-whatsapp-audios/{message_sid}_chat_response.ogg"
+            try:
+                s3.put_object(
+                    Bucket=AUDIO_BUCKET,
+                    Key=chat_audio_key,
+                    Body=audio_bytes,
+                    ContentType='audio/ogg',
+                    ACL='public-read'  # Hacer el archivo público para que Twilio pueda acceder
+                )
+                print(f"✅ Audio del chat guardado en S3: {chat_audio_key}")
+                
+                # Construir URL pública del audio (sin presigned URL)
+                audio_url = f"https://{AUDIO_BUCKET}.s3.amazonaws.com/{chat_audio_key}"
+                print(f"🔗 URL pública del audio: {audio_url}")
+                print(f"{'='*80}\n")
+                
+                result = {
+                    "audio_url": audio_url,
+                    "s3_key": chat_audio_key,
+                    "audio_size": audio_size,
+                    "response_text": response_text,
+                    "citations": citations,
+                    "stores_used": stores_used
+                }
+                
+                print("✅ RESPUESTA COMPLETA A RETORNAR:")
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+                print(f"{'='*80}\n")
+                
+                return result
+                
+            except Exception as e:
+                print(f"❌ Error guardando audio del chat en S3: {e}")
+                print(f"{'='*80}\n")
+                return None
+        else:
+            # No hay audio, solo texto
+            print("⚠️  No se recibió audio en la respuesta, solo texto")
+            
+            result = {
+                "response_text": response_text,
+                "citations": citations,
+                "stores_used": stores_used
+            }
+            
+            print("✅ RESPUESTA COMPLETA A RETORNAR (solo texto):")
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            print(f"{'='*80}\n")
+            
+            return result
         
     except Exception as e:
         print(f"Error llamando al chat API: {e}")
@@ -583,51 +645,80 @@ def _send_whatsapp_message(to_number: str, message: str, emotions: Optional[Dict
         return False
     
     try:
-        print(f"Enviando transcripción y emociones por WhatsApp a {to_number}...")
-        
-        # Formatear el mensaje con la transcripción y respuesta del chat
-        formatted_message = f"⚖️ *Respuesta de nuestro equipo legal:*\n\nHemos analizado tu solicitud:\n\n📝 *Tu consulta:*\n{message}"
-        
-        # Agregar respuesta del chat API si está disponible
-        if chat_response:
-            # Extraer la respuesta del chat según la estructura del API
-            # Ajustar según la estructura real de la respuesta
-            if isinstance(chat_response, dict):
-                # Intentar extraer el texto de respuesta de diferentes posibles campos
-                answer = chat_response.get('answer') or chat_response.get('response') or chat_response.get('text') or str(chat_response)
-                formatted_message += f"\n\n💬 *Respuesta del sistema:*\n{answer}"
-        
-        # Agregar análisis de emociones si está disponible
-        if emotions:
-            formatted_message += "\n\n🎭 *Análisis de Emociones:*\n"
+        # Si hay respuesta del chat con audio, enviar el audio
+        if chat_response and isinstance(chat_response, dict) and chat_response.get('audio_url'):
+            print(f"Enviando audio del chat API por WhatsApp a {to_number}...")
             
-            # Ordenar emociones por valor descendente
-            sorted_emotions = sorted(emotions.items(), key=lambda x: x[1], reverse=True)
+            audio_url = chat_response.get('audio_url')
+            response_text = chat_response.get('response_text', '')
             
-            # Mostrar las 3 emociones principales
-            top_emotions = sorted_emotions[:3]
+            # Construir el mensaje con el texto de respuesta (limitado a 1000 caracteres)
+            body_message = "🎙️ *Respuesta de nuestro equipo legal:*\n\n"
             
-            emotion_emojis = {
-                "alegría": "😊",
-                "tristeza": "😢",
-                "enojo": "😠",
-                "miedo": "😨",
-                "sorpresa": "😲",
-                "disgusto": "🤢",
-                "estrés": "😰",
-                "calma": "😌",
-                "duda": "🤔",
-                "frustración": "😤",
-                "seguridad": "😎"
-            }
+            if response_text:
+                # Limitar el texto para no exceder el límite de WhatsApp
+                truncated_response = response_text[:1000] + "..." if len(response_text) > 1000 else response_text
+                body_message += f"{truncated_response}\n\n"
             
-            for emotion, value in top_emotions:
-                emoji = emotion_emojis.get(emotion.lower(), "•")
-                percentage = value * 100
-                formatted_message += f"\n{emoji} {emotion.capitalize()}: {percentage:.1f}%"
+            body_message += "🔊 *Escucha la respuesta completa en el audio adjunto*"
+            
+            # Enviar mensaje con el audio
+            twilio_message = twilio_client.messages.create(
+                from_=TWILIO_WHATSAPP_NUMBER,
+                body=body_message,
+                media_url=[audio_url],
+                to=to_number
+            )
+            
+            print(f"✅ Audio enviado exitosamente. SID: {twilio_message.sid}")
+            print(f"   Audio URL: {audio_url[:100]}...")
+            print(f"   Texto incluido: {len(response_text)} caracteres")
+            return True
         
-        # Agregar mensaje de cierre
-        formatted_message += "\n\nℹ️ Si necesitas más información, envíanos otro mensaje de audio."
+        # Si no hay audio, enviar mensaje de texto
+        print(f"Enviando respuesta de texto por WhatsApp a {to_number}...")
+        
+        # Si hay respuesta del chat API en texto, usarla
+        if chat_response and isinstance(chat_response, dict) and chat_response.get('response_text'):
+            response_text = chat_response.get('response_text', '')
+            
+            # Limitar el texto para no exceder el límite de WhatsApp (1400 caracteres)
+            truncated_response = response_text[:1400] + "..." if len(response_text) > 1400 else response_text
+            
+            formatted_message = f"💬 *Respuesta de nuestro equipo legal:*\n\n{truncated_response}"
+        else:
+            # Fallback: mostrar solo la transcripción
+            truncated_message = message[:500] + "..." if len(message) > 500 else message
+            formatted_message = f"📝 *Tu consulta:*\n{truncated_message}"
+            
+            # Agregar análisis de emociones si está disponible (solo top 3)
+            if emotions:
+                formatted_message += "\n\n🎭 *Emociones:*\n"
+                
+                # Ordenar emociones por valor descendente
+                sorted_emotions = sorted(emotions.items(), key=lambda x: x[1], reverse=True)
+                
+                # Mostrar las 3 emociones principales
+                top_emotions = sorted_emotions[:3]
+                
+                emotion_emojis = {
+                    "alegría": "😊",
+                    "tristeza": "😢",
+                    "enojo": "😠",
+                    "miedo": "😨",
+                    "sorpresa": "😲",
+                    "disgusto": "🤢",
+                    "estrés": "😰",
+                    "calma": "😌",
+                    "duda": "🤔",
+                    "frustración": "😤",
+                    "seguridad": "😎"
+                }
+                
+                for emotion, value in top_emotions:
+                    emoji = emotion_emojis.get(emotion.lower(), "•")
+                    percentage = value * 100
+                    formatted_message += f"{emoji} {emotion.capitalize()}: {percentage:.1f}%\n"
         
         # Enviar el mensaje usando Twilio
         twilio_message = twilio_client.messages.create(
