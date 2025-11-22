@@ -3,3 +3,4 @@ requests
 twilio
 openai>=1.0.0
 elevenlabs
+langsmith

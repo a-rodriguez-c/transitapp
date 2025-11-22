@@ -10,6 +10,7 @@ import requests
 from openai import OpenAI
 from elevenlabs import ElevenLabs
 from twilio.rest import Client
+from langsmith import traceable
 
 s3 = boto3.client("s3")
 
@@ -39,6 +40,7 @@ def _response(status_code: int, body: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+@traceable(name="WhatsApp_Audio_Handler", run_type="chain")
 def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     """Handler principal para el webhook de WhatsApp vía Twilio.
 
@@ -55,6 +57,7 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     return _response(200, {"message": "ok"})
 
 
+@traceable(name="Process_Audio_Message", run_type="chain")
 def _handle_incoming_message(event: Dict[str, Any]) -> Dict[str, Any]:
     # Debug: log del evento completo
     print(f"DEBUG: Event recibido: {json.dumps(event)}")
@@ -146,8 +149,8 @@ def _handle_incoming_message(event: Dict[str, Any]) -> Dict[str, Any]:
             except Exception as e:
                 print(f"Error guardando transcripción en S3: {e}")
             
-            # NODO 3: Enviar la transcripción de vuelta al usuario por WhatsApp
-            _send_whatsapp_message(from_number, transcription)
+            # NODO 3: Enviar la transcripción y emociones de vuelta al usuario por WhatsApp
+            _send_whatsapp_message(from_number, transcription, emotions)
 
     return _response(200, {
         "status": "ok",
@@ -163,6 +166,7 @@ def _handle_incoming_message(event: Dict[str, Any]) -> Dict[str, Any]:
     })
 
 
+@traceable(name="Download_Upload_S3", run_type="tool")
 def _download_and_upload_to_s3(media_url: str, content_type: str, bucket: str, object_key: str) -> tuple[bool, int, bytes]:
     # Descargamos el media protegido de Twilio usando auth básica con SID y auth token
     try:
@@ -188,6 +192,7 @@ def _download_and_upload_to_s3(media_url: str, content_type: str, bucket: str, o
         return False, size_bytes, audio_bytes
 
 
+@traceable(name="Analyze_Emotions_ElevenLabs", run_type="llm", metadata={"provider": "elevenlabs"})
 def _analyze_emotions_elevenlabs(audio_bytes: bytes, message_sid: str) -> Optional[Dict[str, float]]:
     """Analiza las emociones del audio usando ElevenLabs.
     
@@ -235,6 +240,7 @@ def _analyze_emotions_elevenlabs(audio_bytes: bytes, message_sid: str) -> Option
         return _analyze_emotions_fallback(audio_bytes, message_sid)
 
 
+@traceable(name="Analyze_Emotions_Fallback", run_type="tool")
 def _analyze_emotions_fallback(audio_bytes: bytes, message_sid: str) -> Optional[Dict[str, float]]:
     """Análisis de emociones alternativo usando características básicas del audio."""
     try:
@@ -271,6 +277,7 @@ def _analyze_emotions_fallback(audio_bytes: bytes, message_sid: str) -> Optional
         return None
 
 
+@traceable(name="Transcribe_Audio_Whisper", run_type="llm", metadata={"provider": "openai", "model": "whisper-1"})
 def _transcribe_audio(audio_bytes: bytes, message_sid: str) -> Optional[str]:
     """Transcribe el audio usando OpenAI Whisper API."""
     if not openai_client:
@@ -299,17 +306,47 @@ def _transcribe_audio(audio_bytes: bytes, message_sid: str) -> Optional[str]:
         return None
 
 
-def _send_whatsapp_message(to_number: str, message: str) -> bool:
-    """Envía un mensaje de WhatsApp al usuario usando Twilio."""
+@traceable(name="Send_WhatsApp_Response", run_type="tool", metadata={"provider": "twilio"})
+def _send_whatsapp_message(to_number: str, message: str, emotions: Optional[Dict[str, float]] = None) -> bool:
+    """Envía un mensaje de WhatsApp al usuario usando Twilio con transcripción y análisis de emociones."""
     if not twilio_client:
         print("Twilio client no configurado, no se puede enviar mensaje")
         return False
     
     try:
-        print(f"Enviando transcripción por WhatsApp a {to_number}...")
+        print(f"Enviando transcripción y emociones por WhatsApp a {to_number}...")
         
         # Formatear el mensaje con la transcripción
         formatted_message = f"📝 *Transcripción de tu audio:*\n\n{message}"
+        
+        # Agregar análisis de emociones si está disponible
+        if emotions:
+            formatted_message += "\n\n🎭 *Análisis de Emociones:*\n"
+            
+            # Ordenar emociones por valor descendente
+            sorted_emotions = sorted(emotions.items(), key=lambda x: x[1], reverse=True)
+            
+            # Mostrar las 3 emociones principales
+            top_emotions = sorted_emotions[:3]
+            
+            emotion_emojis = {
+                "alegría": "😊",
+                "tristeza": "😢",
+                "enojo": "😠",
+                "miedo": "😨",
+                "sorpresa": "😲",
+                "disgusto": "🤢",
+                "estrés": "😰",
+                "calma": "😌",
+                "duda": "🤔",
+                "frustración": "😤",
+                "seguridad": "😎"
+            }
+            
+            for emotion, value in top_emotions:
+                emoji = emotion_emojis.get(emotion.lower(), "•")
+                percentage = value * 100
+                formatted_message += f"\n{emoji} {emotion.capitalize()}: {percentage:.1f}%"
         
         # Enviar el mensaje usando Twilio
         twilio_message = twilio_client.messages.create(
